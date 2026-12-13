@@ -1,6 +1,7 @@
 const {
   default: makeWASocket,
   useMultiFileAuthState,
+  fetchLatestBaileysVersion,
   downloadMediaMessage,
   DisconnectReason
 } = require("@whiskeysockets/baileys");
@@ -42,8 +43,10 @@ function getNameOrNumber(jid = "", pushName = "") {
 async function startBot() {
   console.log("Запуск WhatsApp-бота...");
   const { state, saveCreds } = await useMultiFileAuthState("./auth_session");
+  const { version } = await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
+    version,
     auth: state,
     browser: ["Ubuntu", "Chrome", "20.0.04"],
     logger: P({ level: "silent" })
@@ -63,7 +66,8 @@ async function startBot() {
       const code = lastDisconnect?.error?.output?.statusCode;
       console.log("Соединение закрыто, код:", code);
       if (code !== DisconnectReason.loggedOut) {
-        startBot();
+        const delayMs = code === 405 ? 25000 : 5000;
+        setTimeout(() => startBot(), delayMs);
       }
     }
   });
