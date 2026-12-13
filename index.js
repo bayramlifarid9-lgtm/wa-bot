@@ -437,45 +437,61 @@ async function startBot() {
     }
 
     if (firstWord === "/hw") {
-      const hasDirectImage = Boolean(msg.message.imageMessage);
-      const quotedImage = quoted?.quotedMessage?.imageMessage;
+      try {
+        if (!process.env.GEMINI_API_KEY) {
+          await sock.sendMessage(chatId, {
+            text: "Gemini\nНе задан ключ GEMINI_API_KEY в настройках Railway."
+          });
+          return;
+        }
 
-      if (!hasDirectImage && !quotedImage) {
-        await sock.sendMessage(chatId, {
-          text: "Gemini\nПрикрепи фото задания вместе с /hw или ответь командой на фото."
-        });
-        return;
-      }
+        const hasDirectImage = Boolean(msg.message.imageMessage);
+        const quotedImage = quoted?.quotedMessage?.imageMessage;
 
-      const targetMsg = hasDirectImage
-        ? msg
-        : {
-            key: {
-              remoteJid: chatId,
-              id: quoted.stanzaId,
-              participant: quoted.participant
+        if (!hasDirectImage && !quotedImage) {
+          await sock.sendMessage(chatId, {
+            text: "Gemini\nПрикрепи фото задания вместе с /hw или ответь командой на фото."
+          });
+          return;
+        }
+
+        const targetMsg = hasDirectImage
+          ? msg
+          : {
+              key: {
+                remoteJid: chatId,
+                id: quoted.stanzaId,
+                participant: quoted.participant
+              },
+              message: { imageMessage: quotedImage }
+            };
+
+        const mimeType =
+          targetMsg.message?.imageMessage?.mimetype || "image/jpeg";
+        const buffer = await downloadMediaMessage(targetMsg, "buffer", {});
+        const base64Image = buffer.toString("base64");
+
+        const analysis = await ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: [
+            {
+              inlineData: {
+                mimeType,
+                data: base64Image
+              }
             },
-            message: { imageMessage: quotedImage }
-          };
+            "Найди все задания на фото и напиши краткие и точные ответы по каждому номеру. Также укажи в конце: МЕСТО_ЕСТЬ или МЕСТА_НЕТ (хватает ли пустых полей рядом с заданиями, чтобы вписать ответы)."
+          ]
+        });
 
-      const buffer = await downloadMediaMessage(targetMsg, "buffer", {});
-      const base64Image = buffer.toString("base64");
-
-      const analysis = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: [
-          {
-            inlineData: {
-              mimeType: "image/jpeg",
-              data: base64Image
-            }
-          },
-          "Найди все задания на фото и напиши краткие и точные ответы по каждому номеру. Также укажи в конце: МЕСТО_ЕСТЬ или МЕСТА_НЕТ (хватает ли пустых полей рядом с заданиями, чтобы вписать ответы)."
-        ]
-      });
-
-      const answerText = analysis.text || "Не удалось разобрать задания.";
-      await sock.sendMessage(chatId, { text: `Gemini\n${answerText}` });
+        const answerText = analysis.text || "Не удалось разобрать задания.";
+        await sock.sendMessage(chatId, { text: `Gemini\n${answerText}` });
+      } catch (err) {
+        console.log("Ошибка /hw:", err?.message || err);
+        await sock.sendMessage(chatId, {
+          text: `Gemini\nОшибка при разборе фото: ${err?.message || "неизвестная ошибка"}`
+        });
+      }
     }
   });
 }
