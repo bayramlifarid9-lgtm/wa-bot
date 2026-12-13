@@ -6,8 +6,9 @@ const {
   DisconnectReason
 } = require("@whiskeysockets/baileys");
 const { GoogleGenAI } = require("@google/genai");
-const QRCode = require("qrcode");
 const P = require("pino");
+
+const PHONE_NUMBER = "994502127603";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -54,15 +55,21 @@ async function startBot() {
 
   sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
-    if (qr) {
-      const rawQr = await QRCode.toString(qr, { type: "terminal", small: true });
-      const compactQr = rawQr
-        .split("\n")
-        .filter((line) => line.trim().length > 0)
-        .join("\n");
-      console.log("Отсканируй этот QR в WhatsApp -> Связанные устройства:\n" + compactQr);
-    }
+  if (!sock.authState.creds.registered) {
+    setTimeout(async () => {
+      try {
+        const cleanNumber = PHONE_NUMBER.replace(/\D/g, "");
+        const code = await sock.requestPairingCode(cleanNumber);
+        console.log("========================================");
+        console.log("КОД ПРИВЯЗКИ WHATSAPP:", code);
+        console.log("========================================");
+      } catch (err) {
+        console.log("Ошибка запроса кода привязки:", err?.message || err);
+      }
+    }, 3000);
+  }
+
+  sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
     if (connection === "open") {
       console.log("WhatsApp успешно подключён!");
     }
