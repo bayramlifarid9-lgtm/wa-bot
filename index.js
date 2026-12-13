@@ -312,6 +312,20 @@ async function getGroupMentions(sock, chatId) {
   }
 }
 
+function formatForWhatsApp(raw = "") {
+  return String(raw)
+    .replace(/\$\$/g, "")
+    .replace(/\$/g, "")
+    .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, "($1)/($2)")
+    .replace(/\\times/g, "×")
+    .replace(/\\cdot/g, "·")
+    .replace(/\\left|\\right/g, "")
+    .replace(/^#+\s*/gm, "")
+    .replace(/\*+/g, "")
+    .replace(/---/g, "")
+    .trim();
+}
+
 async function startBot() {
   loadNameCache();
   console.log("Запуск WhatsApp-бота...");
@@ -480,11 +494,11 @@ async function startBot() {
                 data: base64Image
               }
             },
-            "Найди все задания на фото и напиши краткие и точные ответы по каждому номеру. Также укажи в конце: МЕСТО_ЕСТЬ или МЕСТА_НЕТ (хватает ли пустых полей рядом с заданиями, чтобы вписать ответы)."
+            "Найди все задания на фото и напиши краткие и точные ответы по каждому номеру. Пиши обычным текстом для WhatsApp: НЕ используй LaTeX, знаки $, $$, \\frac, \\times, решётки ### и звёздочки *. Дроби пиши в виде 3/2 или -1,5. В конце напиши: МЕСТО_ЕСТЬ или МЕСТА_НЕТ."
           ]
         });
 
-        const answerText = analysis.text || "Не удалось разобрать задания.";
+        const answerText = formatForWhatsApp(analysis.text) || "Не удалось разобрать задания.";
         await sock.sendMessage(chatId, { text: `Gemini\n${answerText}` });
       } catch (err) {
         console.log("Ошибка /hw:", err?.message || err);
