@@ -40,10 +40,12 @@ function getNameOrNumber(jid = "", pushName = "") {
 }
 
 async function startBot() {
+  console.log("Запуск WhatsApp-бота...");
   const { state, saveCreds } = await useMultiFileAuthState("./auth_session");
 
   const sock = makeWASocket({
     auth: state,
+    browser: ["Ubuntu", "Chrome", "20.0.04"],
     logger: P({ level: "silent" })
   });
 
@@ -54,9 +56,15 @@ async function startBot() {
       console.log("Отсканируй этот QR в WhatsApp -> Связанные устройства:");
       qrcode.generate(qr, { small: true });
     }
+    if (connection === "open") {
+      console.log("WhatsApp успешно подключён!");
+    }
     if (connection === "close") {
       const code = lastDisconnect?.error?.output?.statusCode;
-      if (code !== DisconnectReason.loggedOut) startBot();
+      console.log("Соединение закрыто, код:", code);
+      if (code !== DisconnectReason.loggedOut) {
+        startBot();
+      }
     }
   });
 
