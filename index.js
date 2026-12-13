@@ -65,9 +65,8 @@ async function startBot() {
     if (connection === "close") {
       const code = lastDisconnect?.error?.output?.statusCode;
       console.log("Соединение закрыто, код:", code);
-      if (code !== DisconnectReason.loggedOut) {
-        const delayMs = code === 405 ? 25000 : 5000;
-        setTimeout(() => startBot(), delayMs);
+      if (code !== DisconnectReason.loggedOut && code !== 405) {
+        setTimeout(() => startBot(), 10000);
       }
     }
   });
@@ -84,13 +83,11 @@ async function startBot() {
       ""
     ).trim();
 
-    // Защита от зацикливания на собственных ответах бота
     if (text.startsWith("RP бот") || text.startsWith("Gemini")) return;
 
     const quoted = msg.message.extendedTextMessage?.contextInfo;
     const targetJid = quoted?.participant;
 
-    // Реакция по reply без слэша (например, "+")
     if (targetJid && REPLY_EXACT_TEMPLATES[text]) {
       const senderJid = msg.key.participant || msg.key.remoteJid;
       const who = getNameOrNumber(senderJid, msg.pushName);
@@ -104,8 +101,6 @@ async function startBot() {
     }
 
     const firstWord = text.split(/\s+/)[0].toLowerCase();
-
-    // Бот спит на обычные сообщения и просыпается только на нужные команды
     if (!TRIGGER_COMMANDS.includes(firstWord)) return;
 
     if (firstWord === "/команды") {
