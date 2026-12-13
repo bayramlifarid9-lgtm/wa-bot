@@ -7,7 +7,7 @@
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.0",
-    "@google/genai": "^0.1.0",
+    "@google/genai": "^1.0.0",
     "pino": "^9.0.0",
     "qrcode-terminal": "^0.12.0"
   }
