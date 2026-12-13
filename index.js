@@ -6,7 +6,7 @@ const {
   DisconnectReason
 } = require("@whiskeysockets/baileys");
 const { GoogleGenAI } = require("@google/genai");
-const qrcode = require("qrcode-terminal");
+const QRCode = require("qrcode");
 const P = require("pino");
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -54,10 +54,14 @@ async function startBot() {
 
   sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
+  sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
-      console.log("Отсканируй этот QR в WhatsApp -> Связанные устройства:");
-      qrcode.generate(qr, { small: true });
+      const rawQr = await QRCode.toString(qr, { type: "terminal", small: true });
+      const compactQr = rawQr
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .join("\n");
+      console.log("Отсканируй этот QR в WhatsApp -> Связанные устройства:\n" + compactQr);
     }
     if (connection === "open") {
       console.log("WhatsApp успешно подключён!");
