@@ -9,6 +9,7 @@ const { GoogleGenAI } = require("@google/genai");
 const P = require("pino");
 
 const PHONE_NUMBER = "994502127603";
+const MY_DISPLAY_NAME = "Farid";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -36,9 +37,17 @@ const TRIGGER_COMMANDS = [
   ...Object.keys(REPLY_EXACT_TEMPLATES)
 ];
 
-function getNameOrNumber(jid = "", pushName = "") {
+function resolveDisplayName(sock, jid = "", pushName = "", fromMe = false) {
+  const cleanId = jid.split("@")[0].split(":")[0];
+  if (fromMe || cleanId === PHONE_NUMBER) return MY_DISPLAY_NAME;
   if (pushName) return pushName;
-  return jid.split("@")[0].split(":")[0] || "кто-то";
+
+  const contact = sock?.contacts?.[jid] || sock?.contacts?.[`${cleanId}@s.whatsapp.net`];
+  if (contact?.notify) return contact.notify;
+  if (contact?.verifiedName) return contact.verifiedName;
+  if (contact?.name) return contact.name;
+
+  return cleanId || "кто-то";
 }
 
 async function startBot() {
@@ -101,8 +110,8 @@ async function startBot() {
 
     if (targetJid && REPLY_EXACT_TEMPLATES[text]) {
       const senderJid = msg.key.participant || msg.key.remoteJid;
-      const who = getNameOrNumber(senderJid, msg.pushName);
-      const whom = getNameOrNumber(targetJid);
+      const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe));
+      const whom = resolveDisplayName(sock, targetJid);
       const phrase = REPLY_EXACT_TEMPLATES[text]
         .replace("{кто}", who)
         .replace("{кому}", whom);
@@ -126,8 +135,8 @@ async function startBot() {
 
     if (RP_TEMPLATES[firstWord]) {
       const senderJid = msg.key.participant || msg.key.remoteJid;
-      const who = getNameOrNumber(senderJid, msg.pushName);
-      const whom = targetJid ? getNameOrNumber(targetJid) : "всех в чате";
+      const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe));
+      const whom = targetJid ? resolveDisplayName(sock, targetJid) : "всех в чате";
       const phrase = RP_TEMPLATES[firstWord]
         .replace("{кто}", who)
         .replace("{кому}", whom);
