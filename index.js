@@ -438,7 +438,6 @@ async function startBot() {
     const targetJid = quoted?.participant;
     const mentionedJids = quoted?.mentionedJid || [];
 
-    // Быстрый ответ "+" на сообщение
     if (targetJid && REPLY_EXACT_TEMPLATES[text]) {
       const senderJid = msg.key.participant || msg.key.remoteJid;
       const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
@@ -451,13 +450,10 @@ async function startBot() {
       return;
     }
 
-    // Реагируем только на сообщения со слешем "/"
     if (!text.startsWith("/")) return;
 
     const firstWord = text.split(/\s+/)[0].toLowerCase();
 
-    // 1. Создание своей RP-команды прямо из WhatsApp
-    // Пример: /добавить /дать_чаю 🍵 {кто} налил(а) чай {кому}!
     if (firstWord === "/добавить" || firstWord === "/новая_команда") {
       const match = text.match(/^\/\S+\s+(\/\S+)\s+(.+)$/s);
       if (!match) {
@@ -486,7 +482,6 @@ async function startBot() {
       return;
     }
 
-    // Удаление кастомной команды
     if (firstWord === "/удалить") {
       const targetCmd = text.split(/\s+/)[1]?.toLowerCase();
       if (!targetCmd || !targetCmd.startsWith("/")) {
@@ -504,7 +499,6 @@ async function startBot() {
       return;
     }
 
-    // 2. Список команд
     if (firstWord === "/команды") {
       const rpKeys = Object.keys(RP_TEMPLATES);
       const list = [
@@ -514,13 +508,12 @@ async function startBot() {
         "/всех",
         "/добавить /команда текст (создать свою)",
         "/hw (фото или текст по любому предмету, включая историю)",
-        "/любой_твой_запрос — Gemini ответит сам!"
+        "/любой_твой_запрос — короткая RP-строчка от бота"
       ].join("\n");
       await sock.sendMessage(chatId, { text: `RP бот\nДоступные команды:\n${list}` });
       return;
     }
 
-    // 3. Позвать всех
     if (firstWord === "/всех") {
       const group = await getGroupMentions(sock, chatId);
       await sock.sendMessage(chatId, {
@@ -530,7 +523,6 @@ async function startBot() {
       return;
     }
 
-    // 4. Готовые и пользовательские RP-команды
     if (RP_TEMPLATES[firstWord]) {
       const senderJid = msg.key.participant || msg.key.remoteJid;
       const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
@@ -555,7 +547,6 @@ async function startBot() {
       return;
     }
 
-    // 5. Универсальная домашняя работа /hw (математика, история, пересказ и любые предметы)
     if (firstWord === "/hw") {
       try {
         if (!process.env.GEMINI_API_KEY) {
@@ -639,68 +630,54 @@ async function startBot() {
       return;
     }
 
-    // 6. Гибкий (flexible) режим: любая другая команда со слешем "/" уходит напрямую в Gemini
+    // Неизвестная /команда -> короткая RP-строчка в стиле "Daydream поел червей"
     try {
+      const senderJid = msg.key.participant || msg.key.remoteJid;
+      const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
+      const argName = extractNameFromArgs(text);
+      const whom = targetJid
+        ? resolveDisplayName(sock, targetJid)
+        : mentionedJids.length
+          ? resolveDisplayName(sock, mentionedJids[0])
+          : argName || "";
+
+      const actionText = text.replace(/^\/+/, "").replace(/_/g, " ").trim();
+
       if (!process.env.GEMINI_API_KEY) {
-        await sock.sendMessage(chatId, {
-          text: "Gemini\nНе задан ключ GEMINI_API_KEY в настройках Railway."
-        });
+        const fallbackLine = whom
+          ? `${who} ${actionText} ${whom}`
+          : `${who} ${actionText}`;
+        await sock.sendMessage(chatId, { text: `RP бот\n${fallbackLine}` });
         return;
       }
 
+      const rpPrompt =
+        `Сделай из команды ровно ОДНУ короткую RP-фразу на русском языке в стиле "${who} поел червей". ` +
+        `Участник: "${who}". ` +
+        (whom ? `Цель действия: "${whom}". ` : "Цели нет. ") +
+        `Текст команды: "${actionText}". ` +
+        "Строго: 1 короткое предложение (до 10 слов), без объяснений, без фактов, без советов, без кавычек, без *, #, $. " +
+        "Просто опиши само действие участника.";
+
+      const rpResponse = await ai.models.generateContent({
+        model: "gemini-3.5-flash-lite",
+        contents: rpPrompt
+      });
+
+      const firstLine = (formatForWhatsApp(rpResponse.text) || "")
+        .split(/\r?\n/)[0]
+        .replace(/^["'«»]+|["'«»]+$/g, "")
+        .trim();
+
+      const finalLine =
+        firstLine || (whom ? `${who} ${actionText} ${whom}` : `${who} ${actionText}`);
+
+      await sock.sendMessage(chatId, { text: `RP бот\n${finalLine}` });
+    } catch (err) {
       const senderJid = msg.key.participant || msg.key.remoteJid;
       const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
-      const whom = targetJid ? resolveDisplayName(sock, targetJid) : "";
-      const quotedText = extractQuotedText(quoted);
-      const cleanUserPrompt = text.replace(/^\/+/, "").replace(/_/g, " ").trim();
-
-      const hasDirectImage = Boolean(msg.message.imageMessage);
-      const quotedImage = quoted?.quotedMessage?.imageMessage;
-
-      const flexPrompt =
-        `Ты дружелюбный и остроумный AI-бот в групповом чате WhatsApp. Тебе написал участник по имени ${who}. ` +
-        (whom ? `Он ответил на сообщение участника ${whom}. ` : "") +
-        (quotedText ? `Текст сообщения, на которое ответили: "${quotedText}". ` : "") +
-        `Выполни запрос или отреагируй на команду от себя: "${cleanUserPrompt}". ` +
-        "Отвечай живо, кратко и понятно для чата WhatsApp, обычным текстом без Markdown-решёток ###, звёздочек * и знаков $.";
-
-      const contents = [];
-      if (hasDirectImage || quotedImage) {
-        const targetMsg = hasDirectImage
-          ? msg
-          : {
-              key: {
-                remoteJid: chatId,
-                id: quoted.stanzaId,
-                participant: quoted.participant
-              },
-              message: { imageMessage: quotedImage }
-            };
-        const mimeType =
-          targetMsg.message?.imageMessage?.mimetype || "image/jpeg";
-        const buffer = await downloadMediaMessage(targetMsg, "buffer", {});
-        contents.push({
-          inlineData: {
-            mimeType,
-            data: buffer.toString("base64")
-          }
-        });
-      }
-      contents.push(flexPrompt);
-
-      const flexResponse = await ai.models.generateContent({
-        model: "gemini-3.5-flash-lite",
-        contents
-      });
-
-      const replyText =
-        formatForWhatsApp(flexResponse.text) || "Хм, не придумал, что ответить.";
-      await sock.sendMessage(chatId, { text: `Gemini\n${replyText}` });
-    } catch (err) {
-      console.log("Ошибка гибкой команды:", err?.message || err);
-      await sock.sendMessage(chatId, {
-        text: `Gemini\nНе получилось ответить: ${err?.message || "ошибка API"}`
-      });
+      const actionText = text.replace(/^\/+/, "").replace(/_/g, " ").trim();
+      await sock.sendMessage(chatId, { text: `RP бот\n${who} ${actionText}` });
     }
   });
 }
