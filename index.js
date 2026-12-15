@@ -9,11 +9,13 @@ const { GoogleGenAI } = require("@google/genai");
 const fs = require("fs");
 const P = require("pino");
 
+const BOT_VERSION = "1.2.0";
 const PHONE_NUMBER = "994502127603";
 const MY_LID = "73448722317351";
 const MY_DISPLAY_NAME = "Daydream";
 const CACHE_FILE = "./names.json";
 const CUSTOM_COMMANDS_FILE = "./custom_commands.json";
+const FOOTBALL_FILE = "./football_stats.json";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -130,6 +132,42 @@ const REPLY_EXACT_TEMPLATES = {
 };
 
 const nameCache = new Map();
+const activeJudoFights = new Map();
+const chatRecentHistory = new Map();
+
+function pushChatHistory(chatId, author, text) {
+  if (!chatId || !text) return;
+  const list = chatRecentHistory.get(chatId) || [];
+  list.push(`${author}: ${text}`);
+  if (list.length > 8) list.shift();
+  chatRecentHistory.set(chatId, list);
+}
+
+function getChatHistoryContext(chatId) {
+  const list = chatRecentHistory.get(chatId) || [];
+  return list.slice(-5).join("\n");
+}
+
+function loadFootballStats() {
+  try {
+    if (fs.existsSync(FOOTBALL_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(FOOTBALL_FILE, "utf8"));
+      return {
+        userGoals: Number(parsed.userGoals) || 0,
+        keeperSaves: Number(parsed.keeperSaves) || 0,
+        matches: Number(parsed.matches) || 0,
+        players: parsed.players && typeof parsed.players === "object" ? parsed.players : {}
+      };
+    }
+  } catch (_) {}
+  return { userGoals: 0, keeperSaves: 0, matches: 0, players: {} };
+}
+
+function saveFootballStats(stats) {
+  try {
+    fs.writeFileSync(FOOTBALL_FILE, JSON.stringify(stats, null, 2));
+  } catch (_) {}
+}
 
 function loadCustomCommands() {
   try {
@@ -322,31 +360,35 @@ function extractNameFromArgs(text = "") {
   return cleaned;
 }
 
-async function getGroupMentions(sock, chatId) {
-  if (!String(chatId).endsWith("@g.us")) {
-    return { jids: [], labels: ["всех в чате"] };
-  }
+async function getGroupParticipants(sock, chatId) {
+  if (!String(chatId).endsWith("@g.us")) return [];
   try {
     const metadata = await sock.groupMetadata(chatId);
-    const participants = metadata?.participants || [];
-    const jids = [];
-    const labels = [];
-
-    for (const p of participants) {
+    const list = [];
+    for (const p of metadata?.participants || []) {
       const pJid = p.id || p.lid;
       if (!pJid) continue;
-      jids.push(pJid);
-      labels.push(resolveDisplayName(sock, pJid, p.pushName || "", false, p));
+      list.push({
+        jid: pJid,
+        label: resolveDisplayName(sock, pJid, p.pushName || "", false, p)
+      });
     }
-
-    return {
-      jids,
-      labels: labels.length ? labels : ["всех в чате"]
-    };
+    return list;
   } catch (err) {
     console.log("Ошибка получения участников группы:", err?.message || err);
+    return [];
+  }
+}
+
+async function getGroupMentions(sock, chatId) {
+  const participants = await getGroupParticipants(sock, chatId);
+  if (!participants.length) {
     return { jids: [], labels: ["всех в чате"] };
   }
+  return {
+    jids: participants.map((p) => p.jid),
+    labels: participants.map((p) => p.label)
+  };
 }
 
 function formatForWhatsApp(raw = "") {
@@ -374,10 +416,226 @@ function extractQuotedText(quoted) {
   ).trim();
 }
 
+function parseAim(rawArgs = "") {
+  const s = String(rawArgs).toLowerCase();
+  if (/(лев|left)/.test(s)) return "влево";
+  if (/(прав|right)/.test(s)) return "вправо";
+  if (/(центр|center|сред|по центру)/.test(s)) return "в центр";
+  const dirs = ["влево", "в центр", "вправо"];
+  return dirs[Math.floor(Math.random() * dirs.length)];
+}
+
+function isJudoTurnMove(text = "") {
+  const s = String(text).trim().toLowerCase();
+  if (!s || s.startsWith("/") || s === "+") return false;
+  if (s.length > 60) return false;
+  return /(удар|ударить|брос|бросок|подсеч|захват|удерж|болев|удуша|сэойнагэ|осото|ути мата|осаэкоми|дзюи|хараи|томоэ|кудзурэ|вадза-ари|иппон|дзюдо|judo|throw|sweep|pin|lock)/i.test(
+    s
+  );
+}
+
+async function evaluateJudoMove(fight, actorName, moveText) {
+  const fallbackDelta = 20 + Math.floor(Math.random() * 15);
+  if (!process.env.GEMINI_API_KEY) {
+    return {
+      points: fallbackDelta,
+      techniqueName: moveText,
+      commentary: `🥋 ${actorName} проводит «${moveText}» и выбивает баланс у соперника (+${fallbackDelta} очков)!`
+    };
+  }
+
+  try {
+    const prompt =
+      `Ты умный судья по дзюдо в игровом бою в WhatsApp. ` +
+      `Бойцы: ${fight.fighterA} (очки: ${fight.scoreA}) против ${fight.fighterB} (очки: ${fight.scoreB}), раунд ${fight.round}. ` +
+      `Ход делает ${actorName}: "${moveText}". ` +
+      "Оцени приём с точки зрения логики дзюдо (захват, центр тяжести, рычаг, бросок, удержание, удар). " +
+      "Ответь СТРОГО в 2 короткие строки обычным текстом без *, #, $:\n" +
+      "Строка 1: число очков от 10 до 45 (например: 30)\n" +
+      "Строка 2: одно короткое живое описание хода на русском (до 14 слов).";
+
+    const res = await ai.models.generateContent({
+      model: "gemini-3.5-flash-lite",
+      contents: prompt
+    });
+
+    const lines = formatForWhatsApp(res.text || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const numMatch = (lines[0] || "").match(/\d+/);
+    const pts = numMatch ? Math.max(10, Math.min(45, Number(numMatch[0]))) : fallbackDelta;
+    const line = lines.slice(1).join(" ") || `${actorName} проводит «${moveText}» (+${pts} очков)!`;
+
+    return {
+      points: pts,
+      techniqueName: moveText,
+      commentary: line
+    };
+  } catch (_) {
+    return {
+      points: fallbackDelta,
+      techniqueName: moveText,
+      commentary: `🥋 ${actorName} чётко исполняет «${moveText}» (+${fallbackDelta} очков)!`
+    };
+  }
+}
+
+async function generateMediaAsset(promptText) {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error("Не задан ключ GEMINI_API_KEY.");
+  }
+
+  const response = await ai.models.generateContent({
+    model: "gemini-2.5-flash-image",
+    contents: promptText
+  });
+
+  const parts = response?.candidates?.[0]?.content?.parts || [];
+  for (const part of parts) {
+    if (part?.inlineData?.data) {
+      return {
+        buffer: Buffer.from(part.inlineData.data, "base64"),
+        mimeType: part.inlineData.mimeType || "image/png"
+      };
+    }
+  }
+  throw new Error("Модель не вернула изображение.");
+}
+
+async function sendAsStickerOrImage(sock, chatId, imageBuffer, caption = "") {
+  try {
+    const sharp = require("sharp");
+    const webpBuffer = await sharp(imageBuffer)
+      .resize(512, 512, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
+      .webp()
+      .toBuffer();
+    await sock.sendMessage(chatId, { sticker: webpBuffer });
+  } catch (_) {
+    await sock.sendMessage(chatId, {
+      image: imageBuffer,
+      caption: caption || "Gemini · Медиа"
+    });
+  }
+}
+
+function wantsMediaGeneration(text = "") {
+  return /^(нарисуй|сгенерируй|создай картинку|сделай картинку|сделай арт|покажи картинку|сделай стикер)\b/i.test(
+    text.trim()
+  );
+}
+
+function shouldBotAnswerSmartly(text = "", quoted = null, mentionedJids = [], hasImage = false) {
+  const clean = text.trim();
+  if (!clean && !hasImage) return false;
+  if (clean.startsWith("RP бот") || clean.startsWith("Gemini")) return false;
+  if (clean === "+" || clean.startsWith("/")) return false;
+  if (isJudoTurnMove(clean)) return false;
+
+  const trivialChatter =
+    /^(ок|окей|ага|угу|лол|кек|хаха|ахах|норм|ясн|пон|да|нет|хз|мм|эм|топ|круто|го|ладно|спс|пасиб|ку|прив|хай)$/i.test(
+      clean
+    );
+  if (trivialChatter && !quoted && !mentionedJids.length && !hasImage) return false;
+
+  return true;
+}
+
+async function handleSmartEverything(sock, msg, chatId, text, quoted) {
+  if (!process.env.GEMINI_API_KEY) return;
+
+  const senderJid = msg.key.participant || msg.key.remoteJid;
+  const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
+  const quotedText = extractQuotedText(quoted);
+  const recentCtx = getChatHistoryContext(chatId);
+  const hasDirectImage = Boolean(msg.message.imageMessage);
+  const quotedImage = quoted?.quotedMessage?.imageMessage;
+
+  if (wantsMediaGeneration(text)) {
+    const mediaPrompt = text
+      .replace(/^(нарисуй|сгенерируй|создай картинку|сделай картинку|сделай арт|покажи картинку|сделай стикер)\s*/i, "")
+      .trim() || text;
+    const isSticker = /стикер/i.test(text);
+    const img = await generateMediaAsset(mediaPrompt);
+    if (isSticker) {
+      await sendAsStickerOrImage(sock, chatId, img.buffer, mediaPrompt);
+    } else {
+      await sock.sendMessage(chatId, {
+        image: img.buffer,
+        caption: `Gemini · Арт\n${mediaPrompt}`
+      });
+    }
+    return;
+  }
+
+  const prompt =
+    `Ты умный, живой и полезный ассистент в чате WhatsApp (версия бота ${BOT_VERSION}). ` +
+    `Собеседник: ${who}. ` +
+    (recentCtx ? `Недавние реплики в чате:\n${recentCtx}\n` : "") +
+    (quotedText ? `Сообщение, на которое отвечают: "${quotedText}".\n` : "") +
+    `Текущее сообщение: "${text || "Разбери изображение"}".\n` +
+    "Дай умный, развёрнутый и понятный ответ: сначала прямой ответ/суть, затем 2–3 кратких полезных пункта или следующий шаг (если уместно), без воды и длинных простыней. " +
+    "Пиши чистым текстом для WhatsApp: НЕ используй LaTeX, знаки $, $$, \\frac, решётки ### и звёздочки *.";
+
+  const contents = [];
+  if (hasDirectImage || quotedImage) {
+    const targetMsg = hasDirectImage
+      ? msg
+      : {
+          key: {
+            remoteJid: chatId,
+            id: quoted.stanzaId,
+            participant: quoted.participant
+          },
+          message: { imageMessage: quotedImage }
+        };
+    const mimeType = targetMsg.message?.imageMessage?.mimetype || "image/jpeg";
+    const buffer = await downloadMediaMessage(targetMsg, "buffer", {});
+    contents.push({
+      inlineData: {
+        mimeType,
+        data: buffer.toString("base64")
+      }
+    });
+  }
+  contents.push(prompt);
+
+  const response = await ai.models.generateContent({
+    model: "gemini-3.5-flash-lite",
+    contents
+  });
+
+  const reply = formatForWhatsApp(response.text);
+  if (reply) {
+    const fullCard =
+      `Gemini · Умный ответ\n` +
+      `${reply}\n\n` +
+      `Совет: ответь на это сообщение вопросом или напиши /hw для разбора домашки.`;
+    await sock.sendMessage(chatId, { text: fullCard });
+  }
+}
+
+function buildWhatsNewMessage() {
+  const customCount = Math.max(0, Object.keys(RP_TEMPLATES).length - Object.keys(BASE_RP_TEMPLATES).length);
+  return [
+    `🆕 Что нового в RP-боте (v${BOT_VERSION}):`,
+    "",
+    "1. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков, а при победе присылает арт с татами. Остановка: /стоп_дзюдо.",
+    "2. Не только текст: команды /арт, /картинка, /стикер (или запросы вроде «нарисуй...» и «сделай стикер...») создают картинки и стикеры.",
+    "3. Умные ответы для всего и без слеша: бот отвечает на вопросы, просьбы, разборы и сообщения с фото даже без знака «?» и без «/», учитывая контекст чата.",
+    "4. Домашняя работа по всем предметам (/hw): помогает с историей (краткий пересказ по пунктам, даты, события, ответы на вопросы), математикой, физикой, литературой и другими уроками по фото или тексту.",
+    "5. Свои команды прямо в чате: /добавить /команда текст с {кто} и {кому} создаёт новую команду, /удалить /команда удаляет её, /рандом_рп выбирает случайную команду.",
+    "6. Футбол и мини-игры: /гол [влево|в центр|вправо] (или /пенальти), /счёт (или /стата), /монетка, /кубик, /кто.",
+    `7. Живые имена и чистый текст: бот подставляет имена участников (для тебя — ${MY_DISPLAY_NAME}), сохраняет их в кэш, не выводит длинные цифры и убирает лишние символы разметки.`,
+    `8. База RP-команд: 100 базовых команд плюс ${customCount} пользовательских команд, а также быстрый ответ «+» на сообщение и /всех для отметки участников.`
+  ].join("\n");
+}
+
 async function startBot() {
   loadNameCache();
   loadCustomCommands();
-  console.log("Запуск WhatsApp-бота...");
+  console.log(`Запуск WhatsApp-бота v${BOT_VERSION}...`);
   const { state, saveCreds } = await useMultiFileAuthState("./auth_session");
   const { version } = await fetchLatestBaileysVersion();
 
@@ -407,7 +665,7 @@ async function startBot() {
 
   sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
     if (connection === "open") {
-      console.log("WhatsApp успешно подключён!");
+      console.log(`WhatsApp успешно подключён! (v${BOT_VERSION})`);
     }
     if (connection === "close") {
       const code = lastDisconnect?.error?.output?.statusCode;
@@ -432,15 +690,84 @@ async function startBot() {
       ""
     ).trim();
 
-    if (!text || text.startsWith("RP бот") || text.startsWith("Gemini")) return;
+    if (!text && !msg.message.imageMessage) return;
+    if (text.startsWith("RP бот") || text.startsWith("Gemini") || text.startsWith("🆕 Что нового")) return;
 
     const quoted = msg.message.extendedTextMessage?.contextInfo;
     const targetJid = quoted?.participant;
     const mentionedJids = quoted?.mentionedJid || [];
+    const senderJid = msg.key.participant || msg.key.remoteJid;
+    const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
+
+    if (text) {
+      pushChatHistory(chatId, who, text);
+    }
+
+    if (/^\/(стоп_дзюдо|сдаться_бой|конец_боя)\b/i.test(text)) {
+      if (activeJudoFights.has(chatId)) {
+        const fight = activeJudoFights.get(chatId);
+        activeJudoFights.delete(chatId);
+        await sock.sendMessage(chatId, {
+          text:
+            `🥋 Бой дзюдо остановлен!\n` +
+            `Итоговый счёт: ${fight.fighterA} (${fight.scoreA}) — ${fight.fighterB} (${fight.scoreB})`
+        });
+      }
+      return;
+    }
+
+    if (activeJudoFights.has(chatId) && !text.startsWith("/") && isJudoTurnMove(text)) {
+      const fight = activeJudoFights.get(chatId);
+      fight.round += 1;
+
+      const evalResult = await evaluateJudoMove(fight, who, text);
+      if (who === fight.fighterA) {
+        fight.scoreA += evalResult.points;
+      } else if (who === fight.fighterB) {
+        fight.scoreB += evalResult.points;
+      } else {
+        fight.scoreA += evalResult.points;
+      }
+
+      const targetScore = 100;
+      const winner =
+        fight.scoreA >= targetScore
+          ? fight.fighterA
+          : fight.scoreB >= targetScore
+            ? fight.fighterB
+            : null;
+
+      if (winner) {
+        activeJudoFights.delete(chatId);
+        const finalText =
+          `🥋 ИППОН! Раунд ${fight.round}\n` +
+          `${evalResult.commentary}\n` +
+          `Счёт: ${fight.fighterA} ${fight.scoreA} : ${fight.scoreB} ${fight.fighterB}\n` +
+          `🏆 Победитель на татами: ${winner}!`;
+
+        await sock.sendMessage(chatId, { text: finalText });
+        try {
+          const img = await generateMediaAsset(
+            `Dynamic martial arts judo illustration on a tatami mat, ${winner} executing a clean judo throw with white judogi, bold comic/anime style, no text`
+          );
+          await sock.sendMessage(chatId, {
+            image: img.buffer,
+            caption: `🏆 Победа ${winner} на татами!`
+          });
+        } catch (_) {}
+      } else {
+        await sock.sendMessage(chatId, {
+          text:
+            `🥋 Раунд ${fight.round} · Дзюдо\n` +
+            `${evalResult.commentary}\n` +
+            `Счёт: ${fight.fighterA} ${fight.scoreA} : ${fight.scoreB} ${fight.fighterB}\n` +
+            `Следующий ход: напиши «ударить» или технику дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми)`
+        });
+      }
+      return;
+    }
 
     if (targetJid && REPLY_EXACT_TEMPLATES[text]) {
-      const senderJid = msg.key.participant || msg.key.remoteJid;
-      const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
       const whom = resolveDisplayName(sock, targetJid);
       const phrase = REPLY_EXACT_TEMPLATES[text]
         .replace("{кто}", who)
@@ -450,9 +777,178 @@ async function startBot() {
       return;
     }
 
-    if (!text.startsWith("/")) return;
+    if (!text.startsWith("/")) {
+      if (shouldBotAnswerSmartly(text, quoted, mentionedJids, Boolean(msg.message.imageMessage))) {
+        try {
+          await handleSmartEverything(sock, msg, chatId, text, quoted);
+        } catch (err) {
+          console.log("Ошибка умного ответа:", err?.message || err);
+        }
+      }
+      return;
+    }
 
     const firstWord = text.split(/\s+/)[0].toLowerCase();
+    const argsText = text.replace(/^\/\S+\s*/, "").trim();
+
+    if (firstWord === "/что_нового" || firstWord === "/обнова" || firstWord === "/changelog") {
+      await sock.sendMessage(chatId, { text: buildWhatsNewMessage() });
+      return;
+    }
+
+    if (firstWord === "/дзюдо") {
+      let opponent = "Соперник";
+      if (targetJid) {
+        opponent = resolveDisplayName(sock, targetJid);
+      } else if (mentionedJids.length) {
+        opponent = resolveDisplayName(sock, mentionedJids[0]);
+      } else if (argsText) {
+        opponent = cleanDisplayName(argsText.replace(/^@+/, "")) || "Соперник";
+      }
+
+      const fightState = {
+        fighterA: who,
+        fighterB: opponent,
+        scoreA: 0,
+        scoreB: 0,
+        round: 0
+      };
+      activeJudoFights.set(chatId, fightState);
+
+      await sock.sendMessage(chatId, {
+        text:
+          `🥋 БОЙ ДЗЮДО НАЧАЛСЯ!\n` +
+          `${who} против ${opponent} (до 100 очков)\n` +
+          `Пишите по очереди: «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ).\n` +
+          `Остановить бой: /стоп_дзюдо`
+      });
+
+      try {
+        const img = await generateMediaAsset(
+          `Two judokas in white and blue judo gis facing each other on a tatami mat before a judo match, energetic sports illustration, no text`
+        );
+        await sock.sendMessage(chatId, {
+          image: img.buffer,
+          caption: `🥋 ${who} vs ${opponent} — выход на татами!`
+        });
+      } catch (_) {}
+      return;
+    }
+
+    if (firstWord === "/арт" || firstWord === "/картинка" || firstWord === "/стикер") {
+      if (!argsText) {
+        await sock.sendMessage(chatId, {
+          text: `Gemini\nНапиши запрос после команды, например:\n${firstWord} кот в кимоно делает бросок дзюдо`
+        });
+        return;
+      }
+      try {
+        const img = await generateMediaAsset(argsText);
+        if (firstWord === "/стикер") {
+          await sendAsStickerOrImage(sock, chatId, img.buffer, argsText);
+        } else {
+          await sock.sendMessage(chatId, {
+            image: img.buffer,
+            caption: `Gemini\n${argsText}`
+          });
+        }
+      } catch (err) {
+        await sock.sendMessage(chatId, {
+          text: `Gemini\nНе получилось создать медиа: ${err?.message || "ошибка"}`
+        });
+      }
+      return;
+    }
+
+    if (firstWord === "/гол" || firstWord === "/пенальти") {
+      const shotDir = parseAim(argsText);
+      const keeperDirs = ["влево", "в центр", "вправо"];
+      const keeperDir = keeperDirs[Math.floor(Math.random() * keeperDirs.length)];
+      const stats = loadFootballStats();
+      stats.matches += 1;
+
+      if (!stats.players[who]) stats.players[who] = 0;
+
+      const isGoal = shotDir !== keeperDir;
+      let outcomeText = "";
+      if (isGoal) {
+        stats.userGoals += 1;
+        stats.players[who] += 1;
+        outcomeText = `⚽ ГОООЛ! ${who} бьёт ${shotDir}, а вратарь прыгает ${keeperDir}!`;
+      } else {
+        stats.keeperSaves += 1;
+        outcomeText = `🧤 СЕЙВ! ${who} пробил ${shotDir}, но вратарь потащил ${keeperDir}!`;
+      }
+
+      saveFootballStats(stats);
+      await sock.sendMessage(chatId, {
+        text:
+          `RP бот · Футбол v${BOT_VERSION}\n` +
+          `${outcomeText}\n` +
+          `Счёт (игроки : вратарь): ${stats.userGoals} : ${stats.keeperSaves}\n` +
+          `Твоих голов: ${stats.players[who]} | Подсказка: /гол влево, /гол в центр, /гол вправо, /счёт`
+      });
+      return;
+    }
+
+    if (firstWord === "/счёт" || firstWord === "/счет" || firstWord === "/стата") {
+      const stats = loadFootballStats();
+      const topPlayers = Object.entries(stats.players)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 5)
+        .map(([name, goals], i) => `${i + 1}. ${name} — ${goals} гол(а)`)
+        .join("\n");
+
+      await sock.sendMessage(chatId, {
+        text:
+          `RP бот · Футбол v${BOT_VERSION}\n` +
+          `Матчей/ударов: ${stats.matches}\n` +
+          `Счёт (игроки : вратарь): ${stats.userGoals} : ${stats.keeperSaves}\n` +
+          (topPlayers ? `Бомбардиры:\n${topPlayers}` : "Голов пока нет — напиши /гол вправо")
+      });
+      return;
+    }
+
+    if (firstWord === "/монетка") {
+      const side = Math.random() < 0.5 ? "Орёл 🦅" : "Решка 🪙";
+      await sock.sendMessage(chatId, { text: `RP бот\n${who} подбросил(а) монетку — выпал(а): ${side}` });
+      return;
+    }
+
+    if (firstWord === "/кубик") {
+      const dice = Math.floor(Math.random() * 6) + 1;
+      await sock.sendMessage(chatId, { text: `RP бот\n🎲 ${who} бросил(а) кубик — выпало: ${dice}` });
+      return;
+    }
+
+    if (firstWord === "/кто") {
+      const participants = await getGroupParticipants(sock, chatId);
+      const reason = argsText || "главный герой дня";
+      let chosen = who;
+      if (participants.length) {
+        chosen = participants[Math.floor(Math.random() * participants.length)].label;
+      }
+      await sock.sendMessage(chatId, {
+        text: `RP бот\n🎯 Думаю, что ${reason} — это ${chosen}!`
+      });
+      return;
+    }
+
+    if (firstWord === "/рандом_рп") {
+      const keys = Object.keys(RP_TEMPLATES);
+      const randCmd = keys[Math.floor(Math.random() * keys.length)];
+      const argName = extractNameFromArgs(text);
+      let whom = "всех в чате";
+      if (targetJid) whom = resolveDisplayName(sock, targetJid);
+      else if (mentionedJids.length) whom = resolveDisplayName(sock, mentionedJids[0]);
+      else if (argName) whom = argName;
+
+      const phrase = RP_TEMPLATES[randCmd]
+        .replace(/\{кто\}/g, who)
+        .replace(/\{кому\}/g, whom);
+      await sock.sendMessage(chatId, { text: `RP бот (${randCmd})\n${phrase}` });
+      return;
+    }
 
     if (firstWord === "/добавить" || firstWord === "/новая_команда") {
       const match = text.match(/^\/\S+\s+(\/\S+)\s+(.+)$/s);
@@ -468,12 +964,8 @@ async function startBot() {
 
       const newCmd = match[1].toLowerCase();
       let template = match[2].trim();
-      if (!template.includes("{кто}")) {
-        template = `{кто} ${template}`;
-      }
-      if (!template.includes("{кому}")) {
-        template = `${template} {кому}`;
-      }
+      if (!template.includes("{кто}")) template = `{кто} ${template}`;
+      if (!template.includes("{кому}")) template = `${template} {кому}`;
 
       saveCustomCommand(newCmd, template);
       await sock.sendMessage(chatId, {
@@ -502,13 +994,17 @@ async function startBot() {
     if (firstWord === "/команды") {
       const rpKeys = Object.keys(RP_TEMPLATES);
       const list = [
-        ...rpKeys.slice(0, 25),
-        `...и ещё ${rpKeys.length - 25} RP-команд (всего ${rpKeys.length})`,
-        "+ (в ответ)",
-        "/всех",
-        "/добавить /команда текст (создать свою)",
-        "/hw (фото или текст по любому предмету, включая историю)",
-        "/любой_твой_запрос — короткая RP-строчка от бота"
+        `Релиз v${BOT_VERSION}`,
+        ...rpKeys.slice(0, 18),
+        `...и ещё ${rpKeys.length - 18} RP-команд (всего ${rpKeys.length})`,
+        "/что_нового — подробный список обновлений",
+        "/дзюдо @ник — пошаговый бой дзюдо",
+        "/арт, /картинка, /стикер — генерация медиа",
+        "/гол [влево|в центр|вправо] и /счёт (футбол)",
+        "/монетка, /кубик, /кто, /рандом_рп",
+        "/добавить /команда текст и /удалить /команда",
+        "/hw (история, пересказ, математика и другие предметы)",
+        "Вопросы и обращения можно писать и БЕЗ слеша!"
       ].join("\n");
       await sock.sendMessage(chatId, { text: `RP бот\nДоступные команды:\n${list}` });
       return;
@@ -524,10 +1020,7 @@ async function startBot() {
     }
 
     if (RP_TEMPLATES[firstWord]) {
-      const senderJid = msg.key.participant || msg.key.remoteJid;
-      const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
       const argName = extractNameFromArgs(text);
-
       let whom = "всех в чате";
       if (targetJid) {
         whom = resolveDisplayName(sock, targetJid);
@@ -566,14 +1059,14 @@ async function startBot() {
           await sock.sendMessage(chatId, {
             text:
               "Gemini\nПришли фото задания или текст после /hw (или ответь /hw на сообщение/фото).\n" +
-              "Помогаю с историей (краткий пересказ, даты, ответы на вопросы), математикой и любыми другими предметами."
+              "Помогаю с историей (краткий пересказ, даты, ответы на вопросы), математикой и другими школьными предметами."
           });
           return;
         }
 
         const hwPrompt =
-          "Ты умный школьный помощник по ВСЕМ предметам (история, математика, физика, биология, география, литература, языки и др.). " +
-          "Если это история, литература или параграф из учебника — сделай понятный краткий пересказ по пунктам, выдели главные даты/события/имена и ответь на вопросы, если они есть. " +
+          "Ты умный школьный помощник по разным предметам: история, математика, физика, биология, география, литература, иностранные языки. " +
+          "Если это история, литература или параграф из учебника — сделай понятный краткий пересказ по пунктам, выдели главные даты, события и имена, а также ответь на вопросы, если они есть. " +
           "Если это математика, физика, химия или тест — реши по шагам и напиши точные ответы по каждому номеру. " +
           "ВАЖНО: пиши обычным чистым текстом для WhatsApp — НЕ используй LaTeX, знаки $, $$, \\frac, \\times, решётки ### и звёздочки *. Дроби пиши как 3/2 или -1,5. " +
           (hasDirectImage || quotedImage
@@ -620,7 +1113,9 @@ async function startBot() {
 
         const answerText =
           formatForWhatsApp(analysis.text) || "Не удалось разобрать задание.";
-        await sock.sendMessage(chatId, { text: `Gemini\n${answerText}` });
+        await sock.sendMessage(chatId, {
+          text: `Gemini · Разбор задания\n${answerText}\n\nШпаргалка: напиши /hw короче — сделаю ещё короче.`
+        });
       } catch (err) {
         console.log("Ошибка /hw:", err?.message || err);
         await sock.sendMessage(chatId, {
@@ -630,10 +1125,7 @@ async function startBot() {
       return;
     }
 
-    // Неизвестная /команда -> короткая RP-строчка в стиле "Daydream поел червей"
     try {
-      const senderJid = msg.key.participant || msg.key.remoteJid;
-      const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
       const argName = extractNameFromArgs(text);
       const whom = targetJid
         ? resolveDisplayName(sock, targetJid)
@@ -674,8 +1166,6 @@ async function startBot() {
 
       await sock.sendMessage(chatId, { text: `RP бот\n${finalLine}` });
     } catch (err) {
-      const senderJid = msg.key.participant || msg.key.remoteJid;
-      const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
       const actionText = text.replace(/^\/+/, "").replace(/_/g, " ").trim();
       await sock.sendMessage(chatId, { text: `RP бот\n${who} ${actionText}` });
     }
