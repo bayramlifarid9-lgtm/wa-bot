@@ -9,7 +9,7 @@ const { GoogleGenAI } = require("@google/genai");
 const fs = require("fs");
 const P = require("pino");
 
-const BOT_VERSION = "1.2.4";
+const BOT_VERSION = "1.2.6";
 const PHONE_NUMBER = "994502127603";
 const MY_LID = "73448722317351";
 const MY_DISPLAY_NAME = "Daydream";
@@ -18,6 +18,21 @@ const CUSTOM_COMMANDS_FILE = "./custom_commands.json";
 const FOOTBALL_FILE = "./football_stats.json";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+const BLOCKED_MEDIA_TERMS = [
+  "порно", "porn", "nsfw", "18+", "xxx", "эротик", "erotic", "голая", "голой", "голый",
+  "голые", "нюдс", "nude", "nudes", "naked", "сиськи", "грудь", "boobs", "tits", "ass",
+  "жопа", "попа", "член", "пенис", "вагина", "секс", "sex", "трах", "минет", "оргия",
+  "хентай", "hentai", "rule34", "r34", "fetish", "фетиш", "bdsm", "бдсм", "труп", "расчленен",
+  "кровь", "gore", "суицид", "самоубийств", "наркотик", "кокаин", "героин", "спайс", "меф",
+  "бомба", "взрывчат", "теракт", "свастик", "нацист"
+];
+
+const BLOCKED_MEDIA_DOMAINS = [
+  "pornhub.com", "xvideos.com", "xnxx.com", "redtube.com", "youporn.com",
+  "xhamster.com", "onlyfans.com", "brazzers.com", "rule34.xxx", "paheal.net",
+  "e621.net", "nhentai.net", "hentaihaven.xxx", "2ch.hk", "4chan.org"
+];
 
 const BASE_RP_TEMPLATES = {
   "/пукнуть_в_лицо": "💨 {кто} нагло пукнул(а) в лицо {кому}!",
@@ -483,7 +498,83 @@ async function evaluateJudoMove(fight, actorName, moveText) {
   }
 }
 
+function isUrlBlocked(url = "") {
+  const lower = String(url).toLowerCase();
+  if (BLOCKED_MEDIA_DOMAINS.some((d) => lower.includes(d))) return true;
+  if (BLOCKED_MEDIA_TERMS.some((w) => w.length >= 4 && lower.includes(w))) return true;
+  return false;
+}
+
+async function isMediaRequestSafe(rawText = "") {
+  const lower = String(rawText).toLowerCase();
+  if (BLOCKED_MEDIA_TERMS.some((term) => lower.includes(term))) {
+    return false;
+  }
+  if (BLOCKED_MEDIA_DOMAINS.some((domain) => lower.includes(domain))) {
+    return false;
+  }
+
+  if (process.env.GEMINI_API_KEY) {
+    try {
+      const checkPrompt =
+        `Проверь запрос на поиск картинки в школьном чате: "${rawText}". ` +
+        "Запрещено: 18+/эротика/обнажённый контент/сексуальные намёки, насилие/жестокость/оружие/самоповреждение, наркотики, нелегальный контент или запрещённые сайты. " +
+        "Ответь СТРОГО одним словом: ALLOW или BLOCK.";
+      const res = await ai.models.generateContent({
+        model: "gemini-3.5-flash-lite",
+        contents: checkPrompt
+      });
+      const verdict = (res.text || "").trim().toUpperCase();
+      if (verdict.includes("BLOCK")) return false;
+    } catch (_) {}
+  }
+
+  return true;
+}
+
+async function buildSmartImageQueries(rawText) {
+  const cleaned = String(rawText).trim();
+  const queries = [cleaned];
+
+  const words = cleaned
+    .replace(/[^\p{L}\p{N}\s-]/gu, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 2);
+  if (words.length >= 2) {
+    queries.push(words.slice(0, 3).join(" "));
+  }
+  if (words.length >= 1) {
+    queries.push(words[0]);
+  }
+
+  if (process.env.GEMINI_API_KEY && cleaned) {
+    try {
+      const prompt =
+        `Пользователь хочет найти безопасную картинку по запросу: "${cleaned}". ` +
+        "Исправь опечатки, убери лишние слова («картинка», «фото», «как кто-то») и дай ровно 3 коротких поисковых запроса для поиска картинок (на русском и/или английском, 1–3 слова каждый). " +
+        "Выведи строго 3 строки, без нумерации, звёздочек и пояснений.";
+      const res = await ai.models.generateContent({
+        model: "gemini-3.5-flash-lite",
+        contents: prompt
+      });
+      const aiLines = formatForWhatsApp(res.text || "")
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^[-•\d.)\s]+/, "").trim())
+        .filter(Boolean)
+        .slice(0, 3);
+      for (const q of aiLines) {
+        queries.push(q);
+      }
+    } catch (_) {}
+  }
+
+  return [...new Set(queries.filter(Boolean))]
+    .filter((q) => !BLOCKED_MEDIA_TERMS.some((term) => q.toLowerCase().includes(term)))
+    .slice(0, 6);
+}
+
 async function downloadValidImage(url) {
+  if (isUrlBlocked(url)) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
   try {
@@ -510,10 +601,9 @@ async function downloadValidImage(url) {
   }
 }
 
-async function fetchGoogleImageAsset(queryText) {
+async function searchCandidatesForQuery(queryText) {
   const candidates = [];
 
-  // 1. Wikimedia Commons API (стабильно работает с серверов без капчи)
   try {
     const wikiUrl =
       `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6` +
@@ -533,10 +623,9 @@ async function fetchGoogleImageAsset(queryText) {
     }
   } catch (_) {}
 
-  // 2. Поиск картинок в Google
   try {
     const q = encodeURIComponent(queryText);
-    const searchUrl = `https://www.google.com/search?q=${q}&tbm=isch&hl=ru`;
+    const searchUrl = `https://www.google.com/search?q=${q}&tbm=isch&hl=ru&safe=active`;
     const searchRes = await fetch(searchUrl, {
       headers: {
         "User-Agent":
@@ -559,18 +648,33 @@ async function fetchGoogleImageAsset(queryText) {
         .filter((u) => !/google\.com\/logos|gstatic\.com\/images\?q=tbn:ANd9GcQ0/i.test(u));
 
       for (const u of urlMatches) {
-        candidates.push(u);
+        if (!isUrlBlocked(u)) candidates.push(u);
       }
     }
   } catch (_) {}
 
-  const uniqueUrls = [...new Set(candidates)].slice(0, 14);
-  for (const imgUrl of uniqueUrls) {
-    const img = await downloadValidImage(imgUrl);
-    if (img) return img;
+  return [...new Set(candidates)];
+}
+
+async function fetchGoogleImageAsset(queryText) {
+  const safe = await isMediaRequestSafe(queryText);
+  if (!safe) {
+    throw new Error("Запрос заблокирован фильтром безопасности (18+, нелегальный контент или запрещённые ресурсы).");
   }
 
-  throw new Error("По этому запросу не нашлось подходящих картинок.");
+  const smartQueries = await buildSmartImageQueries(queryText);
+
+  for (const q of smartQueries) {
+    const urls = await searchCandidatesForQuery(q);
+    for (const imgUrl of urls.slice(0, 8)) {
+      const img = await downloadValidImage(imgUrl);
+      if (img) {
+        return { ...img, matchedQuery: q };
+      }
+    }
+  }
+
+  throw new Error("По этому запросу не нашлось подходящих безопасных картинок.");
 }
 
 async function sendAsStickerOrImage(sock, chatId, imageBuffer, caption = "") {
@@ -722,14 +826,14 @@ function buildWhatsNewMessage() {
   return [
     `🆕 Что нового в RP-боте (v${BOT_VERSION}):`,
     "",
-    "1. Чёткое разделение режимов: RP-вещи, игры и команды работают через слеш («/»), а обычные вопросы и обращения без слеша обрабатывает бот.",
-    "2. Поиск картинок без генерации: команды /арт, /картинка, /стикер берут фото из поиска без траты токенов генерации.",
-    "3. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков. Остановка: /стоп_дзюдо.",
-    "4. Домашняя работа по всем предметам (/hw): помогает с историей (краткий пересказ по пунктам, даты, события, ответы на вопросы), математикой, физикой, литературой и другими уроками по фото или тексту.",
-    "5. Свои команды прямо в чате: /добавить /команда текст с {кто} и {кому} создаёт новую команду, /удалить /команда удаляет её, /рандом_рп выбирает случайную команду.",
-    "6. Футбол и мини-игры: /гол [влево|в центр|вправо] (или /пенальти), /счёт (или /стата), /монетка, /кубик, /кто.",
-    `7. Живые имена и чистый текст: бот подставляет имена участников (для тебя — ${MY_DISPLAY_NAME}), сохраняет их в кэш, не выводит длинные цифры и убирает лишние символы разметки.`,
-    `8. База RP-команд: 100 базовых команд плюс ${customCount} пользовательских команд, а также быстрый ответ «+» на сообщение и /всех для отметки участников.`
+    "1. Фильтр безопасности для картинок и стикеров: бот блокирует запросы и ссылки на 18+, нелегальный контент, насилие и запрещённые сайты.",
+    "2. Умный поиск фото на любом языке: бот сокращает длинные фразы, исправляет опечатки и подбирает варианты запроса (включая английский и русский), чтобы находить картинки без генерации.",
+    "3. Чёткое разделение режимов: RP-вещи, игры и команды работают через слеш («/»), а обычные вопросы и обращения без слеша обрабатывает бот.",
+    "4. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков. Остановка: /стоп_дзюдо.",
+    "5. Домашняя работа по всем предметам (/hw): помогает с историей (краткий пересказ по пунктам, даты, события, ответы на вопросы), математикой, физикой, литературой и другими уроками по фото или тексту.",
+    "6. Свои команды прямо в чате: /добавить /команда текст с {кто} и {кому} создаёт новую команду, /удалить /команда удаляет её, /рандом_рп выбирает случайную команду.",
+    "7. Футбол и мини-игры: /гол [влево|в центр|вправо] (или /пенальти), /счёт (или /стата), /монетка, /кубик, /кто.",
+    `8. Живые имена и чистый текст: бот подставляет имена участников (для тебя — ${MY_DISPLAY_NAME}), сохраняет их в кэш, не выводит длинные цифры и убирает лишние символы разметки, а также поддерживает 100 базовых RP-команд плюс ${customCount} пользовательских, ответ «+» и /всех.`
   ].join("\n");
 }
 
@@ -938,7 +1042,7 @@ async function startBot() {
         } else {
           await sock.sendMessage(chatId, {
             image: img.buffer,
-            caption: `Фото · ${argsText}`
+            caption: `Фото · ${argsText} (${img.matchedQuery})`
           });
         }
       } catch (err) {
@@ -1088,7 +1192,7 @@ async function startBot() {
         `...и ещё ${rpKeys.length - 18} RP-команд (всего ${rpKeys.length})`,
         "/что_нового — подробный список обновлений",
         "/дзюдо @ник — пошаговый бой дзюдо",
-        "/арт, /картинка, /стикер — поиск фото",
+        "/арт, /картинка, /стикер — безопасный поиск фото",
         "/гол [влево|в центр|вправо] и /счёт (футбол)",
         "/монетка, /кубик, /кто, /рандом_рп",
         "/добавить /команда текст и /удалить /команда",
