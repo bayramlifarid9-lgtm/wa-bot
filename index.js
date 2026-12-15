@@ -9,7 +9,7 @@ const { GoogleGenAI } = require("@google/genai");
 const fs = require("fs");
 const P = require("pino");
 
-const BOT_VERSION = "1.2.2";
+const BOT_VERSION = "1.2.3";
 const PHONE_NUMBER = "994502127603";
 const MY_LID = "73448722317351";
 const MY_DISPLAY_NAME = "Daydream";
@@ -483,26 +483,69 @@ async function evaluateJudoMove(fight, actorName, moveText) {
   }
 }
 
-async function generateMediaAsset(promptText) {
-  if (!process.env.GEMINI_API_KEY) {
-    throw new Error("Не задан ключ GEMINI_API_KEY.");
-  }
+async function fetchGoogleImageAsset(queryText) {
+  const q = encodeURIComponent(`${queryText} картинка фото`);
+  const searchUrl = `https://www.google.com/search?q=${q}&tbm=isch&hl=ru`;
 
-  const response = await ai.models.generateContent({
-    model: "gemini-2.5-flash-image",
-    contents: promptText
+  const searchRes = await fetch(searchUrl, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"
+    }
   });
 
-  const parts = response?.candidates?.[0]?.content?.parts || [];
-  for (const part of parts) {
-    if (part?.inlineData?.data) {
-      return {
-        buffer: Buffer.from(part.inlineData.data, "base64"),
-        mimeType: part.inlineData.mimeType || "image/png"
-      };
-    }
+  if (!searchRes.ok) {
+    throw new Error("Не удалось открыть поиск картинок Google.");
   }
-  throw new Error("Модель не вернула изображение.");
+
+  const html = await searchRes.text();
+  const decodedHtml = html
+    .replace(/\\u003d/gi, "=")
+    .replace(/\\u0026/gi, "&")
+    .replace(/\\u002F/gi, "/")
+    .replace(/\\\//g, "/");
+
+  const urlMatches = [...decodedHtml.matchAll(/https?:\/\/[^"'\\\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>]*)?/gi)]
+    .map((m) => m[0])
+    .filter((u) => !/gstatic\.com\/images|encrypted-tbn0\.gstatic\.com\/images\?q=tbn:ANd9GcQ0|google\.com\/logos/i.test(u));
+
+  const uniqueUrls = [...new Set(urlMatches)].slice(0, 12);
+  if (!uniqueUrls.length) {
+    throw new Error("По этому запросу не нашлось подходящих картинок в Google.");
+  }
+
+  for (const imgUrl of uniqueUrls) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const imgRes = await fetch(imgUrl, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          Referer: "https://www.google.com/"
+        }
+      });
+      clearTimeout(timer);
+
+      if (!imgRes.ok) continue;
+      const contentType = imgRes.headers.get("content-type") || "";
+      if (!contentType.startsWith("image/")) continue;
+
+      const arrayBuf = await imgRes.arrayBuffer();
+      const buffer = Buffer.from(arrayBuf);
+      if (buffer.length < 1500 || buffer.length > 10 * 1024 * 1024) continue;
+
+      return {
+        buffer,
+        mimeType: contentType.split(";")[0] || "image/jpeg",
+        sourceUrl: imgUrl
+      };
+    } catch (_) {}
+  }
+
+  throw new Error("Не удалось скачать картинку из найденных в Google.");
 }
 
 async function sendAsStickerOrImage(sock, chatId, imageBuffer, caption = "") {
@@ -516,13 +559,13 @@ async function sendAsStickerOrImage(sock, chatId, imageBuffer, caption = "") {
   } catch (_) {
     await sock.sendMessage(chatId, {
       image: imageBuffer,
-      caption: caption || "Gemini · Медиа"
+      caption: caption || "Google Картинки"
     });
   }
 }
 
-function wantsMediaGeneration(text = "") {
-  return /^(нарисуй|сгенерируй|создай картинку|сделай картинку|сделай арт|покажи картинку|сделай стикер)\b/i.test(
+function wantsMediaSearch(text = "") {
+  return /^(нарисуй|сгенерируй|создай картинку|сделай картинку|сделай арт|покажи картинку|найди картинку|скинь фото|найди фото|сделай стикер)\b/i.test(
     text.trim()
   );
 }
@@ -570,7 +613,6 @@ function shouldBotAnswerQuestion(chatId, text = "", quoted = null, mentionedJids
 }
 
 async function handleQuestionReply(sock, msg, chatId, text, quoted) {
-  if (!process.env.GEMINI_API_KEY) return;
   lastSmartReplyAt.set(chatId, Date.now());
 
   const senderJid = msg.key.participant || msg.key.remoteJid;
@@ -580,22 +622,30 @@ async function handleQuestionReply(sock, msg, chatId, text, quoted) {
   const hasDirectImage = Boolean(msg.message.imageMessage);
   const quotedImage = quoted?.quotedMessage?.imageMessage;
 
-  if (wantsMediaGeneration(text)) {
-    const mediaPrompt = text
-      .replace(/^(нарисуй|сгенерируй|создай картинку|сделай картинку|сделай арт|покажи картинку|сделай стикер)\s*/i, "")
+  if (wantsMediaSearch(text)) {
+    const mediaQuery = text
+      .replace(/^(нарисуй|сгенерируй|создай картинку|сделай картинку|сделай арт|покажи картинку|найди картинку|скинь фото|найди фото|сделай стикер)\s*/i, "")
       .trim() || text;
     const isSticker = /стикер/i.test(text);
-    const img = await generateMediaAsset(mediaPrompt);
-    if (isSticker) {
-      await sendAsStickerOrImage(sock, chatId, img.buffer, mediaPrompt);
-    } else {
+    try {
+      const img = await fetchGoogleImageAsset(mediaQuery);
+      if (isSticker) {
+        await sendAsStickerOrImage(sock, chatId, img.buffer, mediaQuery);
+      } else {
+        await sock.sendMessage(chatId, {
+          image: img.buffer,
+          caption: `Google · ${mediaQuery}`
+        });
+      }
+    } catch (err) {
       await sock.sendMessage(chatId, {
-        image: img.buffer,
-        caption: `Gemini · Арт\n${mediaPrompt}`
+        text: `Google\n${err?.message || "Не удалось найти картинку."}`
       });
     }
     return;
   }
+
+  if (!process.env.GEMINI_API_KEY) return;
 
   const prompt =
     `Ты умный и дружелюбный помощник в чате WhatsApp (версия бота ${BOT_VERSION}). ` +
@@ -646,8 +696,8 @@ function buildWhatsNewMessage() {
     `🆕 Что нового в RP-боте (v${BOT_VERSION}):`,
     "",
     "1. Чёткое разделение режимов: RP-вещи, игры и команды работают через слеш («/»), а обычные вопросы и обращения без слеша обрабатывает бот.",
-    "2. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков. Остановка: /стоп_дзюдо.",
-    "3. Генерация медиа: команды /арт, /картинка, /стикер создают картинки и стикеры.",
+    "2. Поиск картинок из Google вместо генерации: команды /арт, /картинка, /стикер и запросы вида «скинь фото...» берут фото из Google без траты токенов генерации.",
+    "3. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков. Остановка: /стоп_дзюдо.",
     "4. Домашняя работа по всем предметам (/hw): помогает с историей (краткий пересказ по пунктам, даты, события, ответы на вопросы), математикой, физикой, литературой и другими уроками по фото или тексту.",
     "5. Свои команды прямо в чате: /добавить /команда текст с {кто} и {кому} создаёт новую команду, /удалить /команда удаляет её, /рандом_рп выбирает случайную команду.",
     "6. Футбол и мини-игры: /гол [влево|в центр|вправо] (или /пенальти), /счёт (или /стата), /монетка, /кубик, /кто.",
@@ -715,7 +765,14 @@ async function startBot() {
     ).trim();
 
     if (!text && !msg.message.imageMessage) return;
-    if (text.startsWith("RP бот") || text.startsWith("Gemini") || text.startsWith("🆕 Что нового")) return;
+    if (
+      text.startsWith("RP бот") ||
+      text.startsWith("Gemini") ||
+      text.startsWith("Google") ||
+      text.startsWith("🆕 Что нового")
+    ) {
+      return;
+    }
 
     const quoted = msg.message.extendedTextMessage?.contextInfo;
     const targetJid = quoted?.participant;
@@ -843,27 +900,23 @@ async function startBot() {
     if (firstWord === "/арт" || firstWord === "/картинка" || firstWord === "/стикер") {
       if (!argsText) {
         await sock.sendMessage(chatId, {
-          text: `Gemini\nНапиши запрос после команды, например:\n${firstWord} кот в кимоно делает бросок дзюдо`
+          text: `Google\nНапиши запрос после команды, например:\n${firstWord} кот в кимоно дзюдо`
         });
         return;
       }
       try {
-        const img = await generateMediaAsset(argsText);
+        const img = await fetchGoogleImageAsset(argsText);
         if (firstWord === "/стикер") {
           await sendAsStickerOrImage(sock, chatId, img.buffer, argsText);
         } else {
           await sock.sendMessage(chatId, {
             image: img.buffer,
-            caption: `Gemini\n${argsText}`
+            caption: `Google · ${argsText}`
           });
         }
       } catch (err) {
-        const msgText = String(err?.message || "");
-        const isQuota = msgText.includes("429") || msgText.includes("RESOURCE_EXHAUSTED");
         await sock.sendMessage(chatId, {
-          text: isQuota
-            ? "Gemini\nЛимит генерации картинок на бесплатном тарифе сейчас исчерпан — попробуй позже или используй текстовые команды."
-            : `Gemini\nНе получилось создать медиа: ${msgText || "ошибка"}`
+          text: `Google\n${err?.message || "Не получилось найти картинку."}`
         });
       }
       return;
@@ -1008,7 +1061,7 @@ async function startBot() {
         `...и ещё ${rpKeys.length - 18} RP-команд (всего ${rpKeys.length})`,
         "/что_нового — подробный список обновлений",
         "/дзюдо @ник — пошаговый бой дзюдо",
-        "/арт, /картинка, /стикер — генерация медиа",
+        "/арт, /картинка, /стикер — фото из Google",
         "/гол [влево|в центр|вправо] и /счёт (футбол)",
         "/монетка, /кубик, /кто, /рандом_рп",
         "/добавить /команда текст и /удалить /команда",
@@ -1068,7 +1121,7 @@ async function startBot() {
           await sock.sendMessage(chatId, {
             text:
               "Gemini\nПришли фото задания или текст после /hw (или ответь /hw на сообщение/фото).\n" +
-              "Помогаю с историей (краткий пересказ, даты, ответы на вопросы), математикой и другими школьными предметами."
+              "Помогаю с историей (краткий пересказ, даты, события, ответы на вопросы), математикой и другими школьными предметами."
           });
           return;
         }
