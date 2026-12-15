@@ -9,7 +9,7 @@ const { GoogleGenAI } = require("@google/genai");
 const fs = require("fs");
 const P = require("pino");
 
-const BOT_VERSION = "1.2.7";
+const BOT_VERSION = "1.2.8";
 const PHONE_NUMBER = "994502127603";
 const MY_LID = "73448722317351";
 const MY_DISPLAY_NAME = "Daydream";
@@ -505,20 +505,22 @@ function isUrlBlocked(url = "") {
   return false;
 }
 
-async function isMediaRequestSafe(rawText = "") {
+function isMediaRequestObviouslyBlocked(rawText = "") {
   const lower = String(rawText).toLowerCase();
-  if (BLOCKED_MEDIA_TERMS.some((term) => lower.includes(term))) {
-    return false;
-  }
-  if (BLOCKED_MEDIA_DOMAINS.some((domain) => lower.includes(domain))) {
-    return false;
-  }
+  return (
+    BLOCKED_MEDIA_TERMS.some((term) => lower.includes(term)) ||
+    BLOCKED_MEDIA_DOMAINS.some((domain) => lower.includes(domain))
+  );
+}
+
+async function isMediaRequestSafe(rawText = "") {
+  if (isMediaRequestObviouslyBlocked(rawText)) return false;
 
   if (process.env.GEMINI_API_KEY) {
     try {
       const checkPrompt =
-        `Проверь запрос на поиск картинки в школьном чате: "${rawText}". ` +
-        "Запрещено: 18+/эротика/обнажённый контент/сексуальные намёки, насилие/жестокость/оружие/самоповреждение, наркотики, нелегальный контент или запрещённые сайты. " +
+        `Проверь запрос на поиск картинки: "${rawText}". ` +
+        "Блокируй только 18+/эротику/обнажёнку, насилие/жестокость/оружие, наркотики, нелегальный контент или запрещённые сайты. Обычные животные, еда, игры, мемы и предметы разрешены. " +
         "Ответь СТРОГО одним словом: ALLOW или BLOCK.";
       const res = await ai.models.generateContent({
         model: "gemini-3.5-flash-lite",
@@ -532,41 +534,22 @@ async function isMediaRequestSafe(rawText = "") {
   return true;
 }
 
-// Проверяем, что картинка реально соответствует смыслу запроса и безопасна
-async function doesImageMatchQuery(imageBuffer, mimeType, originalQuery) {
-  if (!process.env.GEMINI_API_KEY) return true;
-  try {
-    const res = await ai.models.generateContent({
-      model: "gemini-3.5-flash-lite",
-      contents: [
-        {
-          inlineData: {
-            mimeType: mimeType || "image/jpeg",
-            data: imageBuffer.toString("base64")
-          }
-        },
-        `Пользователь искал картинку по запросу: "${originalQuery}". ` +
-          "Посмотри на картинку: подходит ли она по смыслу к запросу (например, если просят кролика — на фото должен быть кролик, а не случайные люди или посторонний предмет), и безопасна ли она (без 18+, жестокости и запрещёнки)? " +
-          "Ответь СТРОГО одним словом: YES или NO."
-      ]
-    });
-    const answer = (res.text || "").trim().toUpperCase();
-    return answer.startsWith("YES");
-  } catch (_) {
-    return true;
-  }
-}
-
 async function buildSmartImageQueries(rawText) {
   const cleaned = String(rawText).trim();
-  const queries = [];
+  const queries = [cleaned];
+
+  const words = cleaned
+    .replace(/[^\p{L}\p{N}\s-]/gu, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 2);
+  if (words.length >= 2) queries.push(words.slice(0, 3).join(" "));
+  if (words.length >= 1) queries.push(words[0]);
 
   if (process.env.GEMINI_API_KEY && cleaned) {
     try {
       const prompt =
-        `Пользователь хочет найти картинку по запросу: "${cleaned}". ` +
-        "Приведи запрос к нормальному виду (исправь опечатки, падежи, убери лишние слова) и дай 4 коротких поисковых запроса (1–3 слова каждый: сначала точный смысл на русском, затем на английском). " +
-        "Выведи строго по одному запросу на строку, без нумерации, звёздочек и пояснений.";
+        `Преобразуй запрос картинки "${cleaned}" в 2–3 коротких поисковых запроса (1–3 слова каждый, на русском и/или английском, без лишних слов и опечаток). ` +
+        "Выведи строго по одному запросу на строку без нумерации и пояснений.";
       const res = await ai.models.generateContent({
         model: "gemini-3.5-flash-lite",
         contents: prompt
@@ -575,30 +558,22 @@ async function buildSmartImageQueries(rawText) {
         .split(/\r?\n/)
         .map((l) => l.replace(/^[-•\d.)\s]+/, "").trim())
         .filter(Boolean)
-        .slice(0, 4);
+        .slice(0, 3);
       for (const q of aiLines) {
         queries.push(q);
       }
     } catch (_) {}
   }
 
-  queries.push(cleaned);
-  const words = cleaned
-    .replace(/[^\p{L}\p{N}\s-]/gu, " ")
-    .split(/\s+/)
-    .filter((w) => w.length > 2);
-  if (words.length >= 2) queries.push(words.slice(0, 3).join(" "));
-  if (words.length >= 1) queries.push(words[0]);
-
   return [...new Set(queries.filter(Boolean))]
-    .filter((q) => !BLOCKED_MEDIA_TERMS.some((term) => q.toLowerCase().includes(term)))
-    .slice(0, 6);
+    .filter((q) => !isMediaRequestObviouslyBlocked(q))
+    .slice(0, 5);
 }
 
 async function downloadValidImage(url) {
   if (isUrlBlocked(url)) return null;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
@@ -626,6 +601,22 @@ async function downloadValidImage(url) {
 async function searchCandidatesForQuery(queryText) {
   const candidates = [];
 
+  // 1. Openverse API (открытый поиск фото/картинок без капчи)
+  try {
+    const ovUrl = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(queryText)}&page_size=8`;
+    const ovRes = await fetch(ovUrl, {
+      headers: { "User-Agent": "WhatsAppBot/1.2 (https://example.com)" }
+    });
+    if (ovRes.ok) {
+      const ovData = await ovRes.json();
+      for (const item of ovData?.results || []) {
+        const u = item?.url || item?.thumbnail;
+        if (u && !isUrlBlocked(u)) candidates.push(u);
+      }
+    }
+  } catch (_) {}
+
+  // 2. Wikimedia Commons API
   try {
     const wikiUrl =
       `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6` +
@@ -639,12 +630,13 @@ async function searchCandidatesForQuery(queryText) {
       for (const p of pages) {
         const info = p?.imageinfo?.[0];
         if (info?.url && /^image\/(jpeg|png|webp|gif)$/i.test(info?.mime || "")) {
-          candidates.push(info.url);
+          if (!isUrlBlocked(info.url)) candidates.push(info.url);
         }
       }
     }
   } catch (_) {}
 
+  // 3. Google Images (резерв)
   try {
     const q = encodeURIComponent(queryText);
     const searchUrl = `https://www.google.com/search?q=${q}&tbm=isch&hl=ru&safe=active`;
@@ -681,32 +673,22 @@ async function searchCandidatesForQuery(queryText) {
 async function fetchGoogleImageAsset(queryText) {
   const safe = await isMediaRequestSafe(queryText);
   if (!safe) {
-    throw new Error("Запрос заблокирован фильтром безопасности (18+, нелегальный контент или запрещённые ресурсы).");
+    throw new Error("Запрос недоступен.");
   }
 
   const smartQueries = await buildSmartImageQueries(queryText);
-  let fallbackCandidate = null;
 
   for (const q of smartQueries) {
     const urls = await searchCandidatesForQuery(q);
-    for (const imgUrl of urls.slice(0, 6)) {
+    for (const imgUrl of urls.slice(0, 8)) {
       const img = await downloadValidImage(imgUrl);
-      if (!img) continue;
-      if (!fallbackCandidate) {
-        fallbackCandidate = { ...img, matchedQuery: q };
-      }
-      const matches = await doesImageMatchQuery(img.buffer, img.mimeType, queryText);
-      if (matches) {
+      if (img) {
         return { ...img, matchedQuery: q };
       }
     }
   }
 
-  if (fallbackCandidate) {
-    return fallbackCandidate;
-  }
-
-  throw new Error("По этому запросу не нашлось подходящих безопасных картинок.");
+  throw new Error(`Не нашёл картинку по запросу «${queryText}». Попробуй короче или другими словами.`);
 }
 
 async function sendAsStickerOrImage(sock, chatId, imageBuffer, caption = "") {
@@ -802,7 +784,7 @@ async function handleQuestionReply(sock, msg, chatId, text, quoted) {
       }
     } catch (err) {
       await sock.sendMessage(chatId, {
-        text: `Поиск\n${err?.message || "По этому запросу не нашлось подходящих картинок."}`
+        text: `Поиск\n${err?.message || `Не нашёл картинку по запросу «${mediaQuery}».`}`
       });
     }
     return;
@@ -858,14 +840,13 @@ function buildWhatsNewMessage() {
   return [
     `🆕 Что нового в RP-боте (v${BOT_VERSION}):`,
     "",
-    "1. Проверка смысла картинки перед отправкой: бот смотрит на найденное фото и отсеивает левые картинки, которые не подходят под запрос, а также блокирует 18+ и запрещёнку.",
-    "2. Умный поиск фото на любом языке: бот сокращает длинные фразы, исправляет опечатки и подбирает варианты запроса (включая английский и русский) без генерации картинок.",
-    "3. Чёткое разделение режимов: RP-вещи, игры и команды работают через слеш («/»), а обычные вопросы и обращения без слеша обрабатывает бот.",
-    "4. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков. Остановка: /стоп_дзюдо.",
-    "5. Домашняя работа по всем предметам (/hw): помогает с историей (краткий пересказ по пунктам, даты, события, ответы на вопросы), математикой, физикой, литературой и другими уроками по фото или тексту.",
-    "6. Свои команды прямо в чате: /добавить /команда текст с {кто} и {кому} создаёт новую команду, /удалить /команда удаляет её, /рандом_рп выбирает случайную команду.",
-    "7. Футбол и мини-игры: /гол [влево|в центр|вправо] (или /пенальти), /счёт (или /стата), /монетка, /кубик, /кто.",
-    `8. Живые имена и чистый текст: бот подставляет имена участников (для тебя — ${MY_DISPLAY_NAME}), сохраняет их в кэш, не выводит длинные цифры и убирает лишние символы разметки, а также поддерживает 100 базовых RP-команд плюс ${customCount} пользовательских, ответ «+» и /всех.`
+    "1. Быстрый поиск фото через Openverse, Wikimedia Commons и Google с автоподбором слов на разных языках и защитой от 18+/запрещёнки.",
+    "2. Чёткое разделение режимов: RP-вещи, игры и команды работают через слеш («/»), а обычные вопросы и обращения без слеша обрабатывает бот.",
+    "3. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков. Остановка: /стоп_дзюдо.",
+    "4. Домашняя работа по всем предметам (/hw): помогает с историей (краткий пересказ по пунктам, даты, события, ответы на вопросы), математикой, физикой, литературой и другими уроками по фото или тексту.",
+    "5. Свои команды прямо в чате: /добавить /команда текст с {кто} и {кому} создаёт новую команду, /удалить /команда удаляет её, /рандом_рп выбирает случайную команду.",
+    "6. Футбол и мини-игры: /гол [влево|в центр|вправо] (или /пенальти), /счёт (или /стата), /монетка, /кубик, /кто.",
+    `7. Живые имена и чистый текст: бот подставляет имена участников (для тебя — ${MY_DISPLAY_NAME}), сохраняет их в кэш, не выводит длинные цифры и убирает лишние символы разметки, а также поддерживает 100 базовых RP-команд плюс ${customCount} пользовательских, ответ «+» и /всех.`
   ].join("\n");
 }
 
@@ -1063,7 +1044,7 @@ async function startBot() {
     if (firstWord === "/арт" || firstWord === "/картинка" || firstWord === "/стикер") {
       if (!argsText) {
         await sock.sendMessage(chatId, {
-          text: `Поиск\nНапиши запрос после команды, например:\n${firstWord} кот в кимоно дзюдо`
+          text: `Поиск\nНапиши запрос после команды, например:\n${firstWord} кролик`
         });
         return;
       }
@@ -1074,12 +1055,12 @@ async function startBot() {
         } else {
           await sock.sendMessage(chatId, {
             image: img.buffer,
-            caption: `Фото · ${argsText} (${img.matchedQuery})`
+            caption: `Фото · ${argsText}`
           });
         }
       } catch (err) {
         await sock.sendMessage(chatId, {
-          text: `Поиск\n${err?.message || "По этому запросу не нашлось подходящих картинок."}`
+          text: `Поиск\n${err?.message || `Не нашёл картинку по запросу «${argsText}».`}`
         });
       }
       return;
@@ -1224,7 +1205,7 @@ async function startBot() {
         `...и ещё ${rpKeys.length - 18} RP-команд (всего ${rpKeys.length})`,
         "/что_нового — подробный список обновлений",
         "/дзюдо @ник — пошаговый бой дзюдо",
-        "/арт, /картинка, /стикер — поиск фото с проверкой смысла",
+        "/арт, /картинка, /стикер — поиск фото",
         "/гол [влево|в центр|вправо] и /счёт (футбол)",
         "/монетка, /кубик, /кто, /рандом_рп",
         "/добавить /команда текст и /удалить /команда",
