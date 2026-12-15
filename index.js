@@ -9,7 +9,7 @@ const { GoogleGenAI } = require("@google/genai");
 const fs = require("fs");
 const P = require("pino");
 
-const BOT_VERSION = "1.2.0";
+const BOT_VERSION = "1.2.2";
 const PHONE_NUMBER = "994502127603";
 const MY_LID = "73448722317351";
 const MY_DISPLAY_NAME = "Daydream";
@@ -134,6 +134,7 @@ const REPLY_EXACT_TEMPLATES = {
 const nameCache = new Map();
 const activeJudoFights = new Map();
 const chatRecentHistory = new Map();
+const lastSmartReplyAt = new Map();
 
 function pushChatHistory(chatId, author, text) {
   if (!chatId || !text) return;
@@ -145,7 +146,7 @@ function pushChatHistory(chatId, author, text) {
 
 function getChatHistoryContext(chatId) {
   const list = chatRecentHistory.get(chatId) || [];
-  return list.slice(-5).join("\n");
+  return list.slice(-4).join("\n");
 }
 
 function loadFootballStats() {
@@ -526,24 +527,51 @@ function wantsMediaGeneration(text = "") {
   );
 }
 
-function shouldBotAnswerSmartly(text = "", quoted = null, mentionedJids = [], hasImage = false) {
+// Для «просто спросить» (без "/"): отвечает только на вопросы, обращения или реплаи на сообщения бота
+function shouldBotAnswerQuestion(chatId, text = "", quoted = null, mentionedJids = [], hasImage = false) {
   const clean = text.trim();
   if (!clean && !hasImage) return false;
-  if (clean.startsWith("RP бот") || clean.startsWith("Gemini")) return false;
+  if (clean.startsWith("RP бот") || clean.startsWith("Gemini") || clean.startsWith("🆕 Что нового")) return false;
   if (clean === "+" || clean.startsWith("/")) return false;
   if (isJudoTurnMove(clean)) return false;
 
-  const trivialChatter =
-    /^(ок|окей|ага|угу|лол|кек|хаха|ахах|норм|ясн|пон|да|нет|хз|мм|эм|топ|круто|го|ладно|спс|пасиб|ку|прив|хай)$/i.test(
+  const isPrivateChat = !String(chatId).endsWith("@g.us");
+  const mentionsBot =
+    /\b(бот|gemini|джимини|джем|ии|ai|помощник|daydream)\b/i.test(clean) ||
+    mentionedJids.some((j) => {
+      const id = String(j).split("@")[0].split(":")[0];
+      return id === PHONE_NUMBER || id === MY_LID;
+    });
+
+  const replyingToBot =
+    Boolean(quoted?.participant) &&
+    (() => {
+      const qId = String(quoted.participant).split("@")[0].split(":")[0];
+      return qId === PHONE_NUMBER || qId === MY_LID;
+    })();
+
+  const isQuestion =
+    clean.includes("?") ||
+    /^(кто|что|где|куда|откуда|когда|зачем|почему|как|сколько|какой|какая|какое|какие|ли|можешь|подскажи|объясни|помоги|расскажи|сравни|переведи|реши)\b/i.test(
       clean
     );
-  if (trivialChatter && !quoted && !mentionedJids.length && !hasImage) return false;
+
+  if (!isPrivateChat && !mentionsBot && !replyingToBot && !(hasImage && clean.length > 0) && !isQuestion) {
+    return false;
+  }
+
+  const now = Date.now();
+  const prev = lastSmartReplyAt.get(chatId) || 0;
+  if (!mentionsBot && !replyingToBot && now - prev < 8000) {
+    return false;
+  }
 
   return true;
 }
 
-async function handleSmartEverything(sock, msg, chatId, text, quoted) {
+async function handleQuestionReply(sock, msg, chatId, text, quoted) {
   if (!process.env.GEMINI_API_KEY) return;
+  lastSmartReplyAt.set(chatId, Date.now());
 
   const senderJid = msg.key.participant || msg.key.remoteJid;
   const who = resolveDisplayName(sock, senderJid, msg.pushName, Boolean(msg.key.fromMe), msg);
@@ -570,12 +598,12 @@ async function handleSmartEverything(sock, msg, chatId, text, quoted) {
   }
 
   const prompt =
-    `Ты умный, живой и полезный ассистент в чате WhatsApp (версия бота ${BOT_VERSION}). ` +
+    `Ты умный и дружелюбный помощник в чате WhatsApp (версия бота ${BOT_VERSION}). ` +
     `Собеседник: ${who}. ` +
-    (recentCtx ? `Недавние реплики в чате:\n${recentCtx}\n` : "") +
+    (recentCtx ? `Недавние сообщения в чате:\n${recentCtx}\n` : "") +
     (quotedText ? `Сообщение, на которое отвечают: "${quotedText}".\n` : "") +
-    `Текущее сообщение: "${text || "Разбери изображение"}".\n` +
-    "Дай умный, развёрнутый и понятный ответ: сначала прямой ответ/суть, затем 2–3 кратких полезных пункта или следующий шаг (если уместно), без воды и длинных простыней. " +
+    `Вопрос или запрос: "${text || "Ответь по изображению"}".\n` +
+    "Ответь ясно, точно и по делу без лишней воды. " +
     "Пиши чистым текстом для WhatsApp: НЕ используй LaTeX, знаки $, $$, \\frac, решётки ### и звёздочки *.";
 
   const contents = [];
@@ -608,11 +636,7 @@ async function handleSmartEverything(sock, msg, chatId, text, quoted) {
 
   const reply = formatForWhatsApp(response.text);
   if (reply) {
-    const fullCard =
-      `Gemini · Умный ответ\n` +
-      `${reply}\n\n` +
-      `Совет: ответь на это сообщение вопросом или напиши /hw для разбора домашки.`;
-    await sock.sendMessage(chatId, { text: fullCard });
+    await sock.sendMessage(chatId, { text: `Gemini\n${reply}` });
   }
 }
 
@@ -621,9 +645,9 @@ function buildWhatsNewMessage() {
   return [
     `🆕 Что нового в RP-боте (v${BOT_VERSION}):`,
     "",
-    "1. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков, а при победе присылает арт с татами. Остановка: /стоп_дзюдо.",
-    "2. Не только текст: команды /арт, /картинка, /стикер (или запросы вроде «нарисуй...» и «сделай стикер...») создают картинки и стикеры.",
-    "3. Умные ответы для всего и без слеша: бот отвечает на вопросы, просьбы, разборы и сообщения с фото даже без знака «?» и без «/», учитывая контекст чата.",
+    "1. Чёткое разделение режимов: RP-вещи, игры и команды работают через слеш («/»), а обычные вопросы и обращения без слеша обрабатывает бот.",
+    "2. Пошаговые бои дзюдо (/дзюдо @ник): по очереди пишешь «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ), судья оценивает ход и ведёт счёт до 100 очков. Остановка: /стоп_дзюдо.",
+    "3. Генерация медиа: команды /арт, /картинка, /стикер создают картинки и стикеры.",
     "4. Домашняя работа по всем предметам (/hw): помогает с историей (краткий пересказ по пунктам, даты, события, ответы на вопросы), математикой, физикой, литературой и другими уроками по фото или тексту.",
     "5. Свои команды прямо в чате: /добавить /команда текст с {кто} и {кому} создаёт новую команду, /удалить /команда удаляет её, /рандом_рп выбирает случайную команду.",
     "6. Футбол и мини-игры: /гол [влево|в центр|вправо] (или /пенальти), /счёт (или /стата), /монетка, /кубик, /кто.",
@@ -746,15 +770,6 @@ async function startBot() {
           `🏆 Победитель на татами: ${winner}!`;
 
         await sock.sendMessage(chatId, { text: finalText });
-        try {
-          const img = await generateMediaAsset(
-            `Dynamic martial arts judo illustration on a tatami mat, ${winner} executing a clean judo throw with white judogi, bold comic/anime style, no text`
-          );
-          await sock.sendMessage(chatId, {
-            image: img.buffer,
-            caption: `🏆 Победа ${winner} на татами!`
-          });
-        } catch (_) {}
       } else {
         await sock.sendMessage(chatId, {
           text:
@@ -778,11 +793,11 @@ async function startBot() {
     }
 
     if (!text.startsWith("/")) {
-      if (shouldBotAnswerSmartly(text, quoted, mentionedJids, Boolean(msg.message.imageMessage))) {
+      if (shouldBotAnswerQuestion(chatId, text, quoted, mentionedJids, Boolean(msg.message.imageMessage))) {
         try {
-          await handleSmartEverything(sock, msg, chatId, text, quoted);
+          await handleQuestionReply(sock, msg, chatId, text, quoted);
         } catch (err) {
-          console.log("Ошибка умного ответа:", err?.message || err);
+          console.log("Ошибка ответа на вопрос:", err?.message || err);
         }
       }
       return;
@@ -822,16 +837,6 @@ async function startBot() {
           `Пишите по очереди: «ударить» или техники дзюдо (осото гари, иппон сэойнагэ, ути мата, осаэкоми, дзюи гатамэ).\n` +
           `Остановить бой: /стоп_дзюдо`
       });
-
-      try {
-        const img = await generateMediaAsset(
-          `Two judokas in white and blue judo gis facing each other on a tatami mat before a judo match, energetic sports illustration, no text`
-        );
-        await sock.sendMessage(chatId, {
-          image: img.buffer,
-          caption: `🥋 ${who} vs ${opponent} — выход на татами!`
-        });
-      } catch (_) {}
       return;
     }
 
@@ -853,8 +858,12 @@ async function startBot() {
           });
         }
       } catch (err) {
+        const msgText = String(err?.message || "");
+        const isQuota = msgText.includes("429") || msgText.includes("RESOURCE_EXHAUSTED");
         await sock.sendMessage(chatId, {
-          text: `Gemini\nНе получилось создать медиа: ${err?.message || "ошибка"}`
+          text: isQuota
+            ? "Gemini\nЛимит генерации картинок на бесплатном тарифе сейчас исчерпан — попробуй позже или используй текстовые команды."
+            : `Gemini\nНе получилось создать медиа: ${msgText || "ошибка"}`
         });
       }
       return;
@@ -1004,7 +1013,7 @@ async function startBot() {
         "/монетка, /кубик, /кто, /рандом_рп",
         "/добавить /команда текст и /удалить /команда",
         "/hw (история, пересказ, математика и другие предметы)",
-        "Вопросы и обращения можно писать и БЕЗ слеша!"
+        "Без слеша бот отвечает на вопросы и обращения"
       ].join("\n");
       await sock.sendMessage(chatId, { text: `RP бот\nДоступные команды:\n${list}` });
       return;
@@ -1114,7 +1123,7 @@ async function startBot() {
         const answerText =
           formatForWhatsApp(analysis.text) || "Не удалось разобрать задание.";
         await sock.sendMessage(chatId, {
-          text: `Gemini · Разбор задания\n${answerText}\n\nШпаргалка: напиши /hw короче — сделаю ещё короче.`
+          text: `Gemini · Разбор задания\n${answerText}`
         });
       } catch (err) {
         console.log("Ошибка /hw:", err?.message || err);
